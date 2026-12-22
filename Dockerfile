@@ -1,7 +1,7 @@
 # =============================================================================
 # UI Build Stage
 # =============================================================================
-FROM node:22-alpine AS ui-build
+FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-build
 
 WORKDIR /app
 
