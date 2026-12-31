@@ -1,12 +1,11 @@
 """Worker that polls Postgres for pending pipeline runs and executes them."""
 
 import asyncio
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from sqlalchemy import create_engine, select, text, update
+from sqlalchemy import create_engine, make_url, select, text, update
 
 from bizon_platform.db.models import Pipeline, PipelineRun
 from bizon_platform.db.session import async_session
@@ -81,13 +80,14 @@ backend = get_backend()
 # Sync DB engine for callbacks
 _sync_engine = None
 
+MARK_FAILED_ATTEMPTS = 300
+
 
 def get_sync_engine():
     """Get or create sync database engine."""
     global _sync_engine
     if _sync_engine is None:
-        sync_url = settings.database_url.replace("+asyncpg", "")
-        _sync_engine = create_engine(sync_url)
+        _sync_engine = create_engine(make_url(settings.database_url).set(drivername="postgresql+psycopg2"))
     return _sync_engine
 
 
@@ -120,9 +120,32 @@ async def claim_next_job() -> tuple[PipelineRun, dict] | None:
         return run, pipeline.config
 
 
+async def mark_run_failed(run_id, error: str) -> None:
+    """Mark a run as failed, retrying so a database outage doesn't leave it running forever."""
+    for attempt in range(1, MARK_FAILED_ATTEMPTS + 1):
+        try:
+            async with async_session() as session:
+                await session.execute(
+                    update(PipelineRun)
+                    .where(PipelineRun.id == run_id)
+                    .where(PipelineRun.status == "running")
+                    .values(
+                        status="failed",
+                        finished_at=datetime.utcnow(),
+                        error=error,
+                    )
+                )
+                await session.commit()
+            return
+        except Exception as e:
+            if attempt == MARK_FAILED_ATTEMPTS:
+                raise
+            print(f"[WARN] Could not mark run {run_id} as failed, retrying: {e}")
+            await asyncio.sleep(settings.worker_poll_interval)
+
+
 async def execute_pipeline(run_id, pipeline_id, config: dict) -> None:
     """Execute a bizon pipeline using the configured backend."""
-    engine = get_sync_engine()
     run_id_str = str(run_id)
     pipeline_id_str = str(pipeline_id)
     log_file_path = None
@@ -133,7 +156,8 @@ async def execute_pipeline(run_id, pipeline_id, config: dict) -> None:
     # Determine output directory for file destinations
     output_dir = None
     if is_file_destination(config):
-        output_dir = str(Path(tempfile.gettempdir()) / "bizon-outputs" / run_id_str)
+        # Must not be the run's storage directory: the backend deletes it after uploading
+        output_dir = str(Path(settings.storage_local_path) / "work" / run_id_str)
 
     # Callbacks for the backend
     def check_cancelled() -> bool:
@@ -158,6 +182,8 @@ async def execute_pipeline(run_id, pipeline_id, config: dict) -> None:
             print(f"[WARN] Failed to flush logs to file: {e}")
 
     try:
+        engine = get_sync_engine()
+
         # Execute via backend
         result = await backend.run(
             run_id=run_id_str,
@@ -218,18 +244,7 @@ async def execute_pipeline(run_id, pipeline_id, config: dict) -> None:
 
     except Exception as e:
         print(f"[ERROR] Execute pipeline error: {e}")
-        async with async_session() as session:
-            await session.execute(
-                update(PipelineRun)
-                .where(PipelineRun.id == run_id)
-                .where(PipelineRun.status == "running")
-                .values(
-                    status="failed",
-                    finished_at=datetime.utcnow(),
-                    error=str(e),
-                )
-            )
-            await session.commit()
+        await mark_run_failed(run_id, str(e))
 
 
 async def worker_loop() -> None:
